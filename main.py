@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 from PIL import Image, ImageOps, ImageDraw
+import numpy as np
 
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -219,7 +220,15 @@ class PixelLab(ctk.CTk):
         self.operation_menu = ctk.CTkOptionMenu(
             self.controls,
             variable=self.operation,
-            values=["RGB → Grayscale", "RGB → CMY"],
+            values=[
+                "RGB → Grayscale",
+                "Grayscale → Binary",
+                "RGB → CMY",
+                "RGB → CMYK",
+                "RGB → HSV",
+                "Rotate 180°",
+                "Resize 70x100"
+            ],
             fg_color="#182d78",
             button_color="#315be0",
             button_hover_color="#5144d9",
@@ -367,9 +376,11 @@ class PixelLab(ctk.CTk):
     def update_preview(self, image, label, which):
         preview = image.copy()
         preview.thumbnail((340, 245), Image.Resampling.LANCZOS)
+        # CTkImage preview uses RGB, while the saved result keeps its original mode.
+        display_image = preview.convert("RGB")
         photo = ctk.CTkImage(
-            light_image=preview, dark_image=preview,
-            size=preview.size
+            light_image=display_image, dark_image=display_image,
+            size=display_image.size
         )
         label.configure(image=photo, text="")
         if which == "original":
@@ -387,12 +398,116 @@ class PixelLab(ctk.CTk):
         choice = self.operation.get()
 
         try:
+            # Convert the image pixels to a NumPy array.
+            # The array shape is (height, width, 3) for RGB images.
+            rgb = np.array(image, dtype=np.float32)
+
             if choice == "RGB → Grayscale":
-                result = ImageOps.grayscale(image)
-            else:  # RGB → CMY
-                result = ImageOps.invert(image)
+                # Gray = 0.299R + 0.587G + 0.114B
+                gray = (
+                    0.299 * rgb[:, :, 0]
+                    + 0.587 * rgb[:, :, 1]
+                    + 0.114 * rgb[:, :, 2]
+                )
+                gray = np.clip(gray, 0, 255).astype(np.uint8)
+                result = Image.fromarray(gray, mode="L")
+
+            elif choice == "Grayscale → Binary":
+                # First calculate grayscale, then compare each pixel with threshold.
+                gray = (
+                    0.299 * rgb[:, :, 0]
+                    + 0.587 * rgb[:, :, 1]
+                    + 0.114 * rgb[:, :, 2]
+                )
+                threshold = 100
+                binary = np.where(gray >= threshold, 255, 0).astype(np.uint8)
+                result = Image.fromarray(binary, mode="L")
+
+            elif choice == "RGB → CMY":
+                # Normalize RGB values to the range 0..1.
+                normalized = rgb / 255.0
+                r = normalized[:, :, 0]
+                g = normalized[:, :, 1]
+                b = normalized[:, :, 2]
+
+                # CMY is the complement of RGB.
+                c = 1 - r
+                m = 1 - g
+                y = 1 - b
+
+                cmy = np.stack((c, m, y), axis=2)
+                cmy = (cmy * 255).clip(0, 255).astype(np.uint8)
+                result = Image.fromarray(cmy, mode="RGB")
+
+            elif choice == "RGB → CMYK":
+                # Normalize RGB values to the range 0..1.
+                normalized = rgb / 255.0
+                r = normalized[:, :, 0]
+                g = normalized[:, :, 1]
+                b = normalized[:, :, 2]
+
+                # Calculate black (K), then calculate C, M and Y.
+                k = 1 - np.maximum(np.maximum(r, g), b)
+                denominator = 1 - k
+                c = np.divide(1 - r - k, denominator,
+                              out=np.zeros_like(r), where=denominator != 0)
+                m = np.divide(1 - g - k, denominator,
+                              out=np.zeros_like(g), where=denominator != 0)
+                y = np.divide(1 - b - k, denominator,
+                              out=np.zeros_like(b), where=denominator != 0)
+
+                cmyk = np.stack((c, m, y, k), axis=2)
+                cmyk = (cmyk * 255).clip(0, 255).astype(np.uint8)
+                result = Image.fromarray(cmyk, mode="CMYK")
+
+            elif choice == "RGB → HSV":
+                # Manual RGB to HSV conversion. H, S and V are scaled to 0..255
+                # so the three channels can be displayed as an image.
+                normalized = rgb / 255.0
+                r = normalized[:, :, 0]
+                g = normalized[:, :, 1]
+                b = normalized[:, :, 2]
+
+                maximum = np.max(normalized, axis=2)
+                minimum = np.min(normalized, axis=2)
+                delta = maximum - minimum
+
+                h = np.zeros_like(maximum)
+                nonzero = delta != 0
+
+                red_max = nonzero & (maximum == r)
+                green_max = nonzero & (maximum == g)
+                blue_max = nonzero & (maximum == b)
+
+                h[red_max] = ((g[red_max] - b[red_max]) / delta[red_max]) % 6
+                h[green_max] = ((b[green_max] - r[green_max]) / delta[green_max]) + 2
+                h[blue_max] = ((r[blue_max] - g[blue_max]) / delta[blue_max]) + 4
+                h = h / 6.0
+
+                saturation = np.zeros_like(maximum)
+                nonblack = maximum != 0
+                saturation[nonblack] = delta[nonblack] / maximum[nonblack]
+                value = maximum
+
+                hsv = np.stack((h, saturation, value), axis=2)
+                hsv = (hsv * 255).clip(0, 255).astype(np.uint8)
+                result = Image.fromarray(hsv, mode="RGB")
+
+            elif choice == "Rotate 180°":
+                # Rotate the original image by 180 degrees.
+                result = image.transpose(Image.Transpose.ROTATE_180)
+
+            elif choice == "Resize 70x100":
+                # Resize the image to the same thumbnail size used in Lab 3.
+                result = image.copy()
+                result.thumbnail((70, 100), Image.Resampling.LANCZOS)
 
             self.converted = result
+
+            # Check the image conversion mode
+            print("Selected Conversion:", choice)
+            print("Image Mode:", self.converted.mode)
+
             self.update_preview(result, self.result_preview, "result")
             self.set_status(f"Conversion completed: {choice}")
 
